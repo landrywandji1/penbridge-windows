@@ -83,3 +83,9 @@ target_link_libraries(PenBridge PRIVATE
 # Static runtime so the shipped exe needs no VC++ redistributable.
 set_property(TARGET PenBridge PROPERTY
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+# We embed our own manifest via app.rc, so disable the linker's auto-generated
+# one (otherwise CVT1100: duplicate MANIFEST resource).
+if(MSVC)
+    target_link_options(PenBridge PRIVATE /MANIFEST:NO)
+endif()
