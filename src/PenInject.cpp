@@ -70,9 +70,14 @@ static bool injectFrame(UINT32 flags, int px, int py, int pressure1024,
 
 bool inject(Phase phase, float nx, float ny, float pressure, int tiltDeg,
             int targetMonitorIndex) {
+    return injectRect(phase, nx, ny, pressure, tiltDeg,
+                      monitors::targetRect(targetMonitorIndex));
+}
+
+bool injectRect(Phase phase, float nx, float ny, float pressure, int tiltDeg,
+                const RECT& r) {
     if (!ensureDevice()) return false;
 
-    RECT r = monitors::targetRect(targetMonitorIndex);
     int w = r.right - r.left;
     int h = r.bottom - r.top;
     if (w <= 0 || h <= 0) {
@@ -137,10 +142,10 @@ bool inject(Phase phase, float nx, float ny, float pressure, int tiltDeg,
         const wchar_t* ph = phase == Phase::Hover ? L"hover"
                           : phase == Phase::Down  ? L"down"
                           : phase == Phase::Up    ? L"up" : L"move";
-        wchar_t buf[200];
+        wchar_t buf[220];
         wsprintfW(buf,
-                  L"peninject phase=%s mon=%d x=%d y=%d pr=%d ok=%d err=%lu",
-                  ph, targetMonitorIndex, px, py, p1024, ok ? 1 : 0, err);
+                  L"peninject phase=%s rect=(%d,%d %dx%d) absX=%d absY=%d pr=%d ok=%d err=%lu",
+                  ph, r.left, r.top, w, h, px, py, p1024, ok ? 1 : 0, err);
         logp::line(buf);
     }
     return ok;

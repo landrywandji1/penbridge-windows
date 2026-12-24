@@ -33,9 +33,16 @@ std::vector<MonitorInfo> enumerate() {
     std::vector<MonitorInfo> list;
     EnumDisplayMonitors(nullptr, nullptr, enumProc,
                         reinterpret_cast<LPARAM>(&list));
-    // Order left-to-right so the picker index is stable and intuitive.
+    // Deterministic order so index N is ALWAYS the same physical monitor for
+    // every caller (capture AND pen injection). Sorting only on `left` leaves a
+    // tie when monitors share a left edge (stacked/aligned), and std::sort can
+    // then order them differently between calls -> capture and injection would
+    // target different displays. Break ties by top, then by the full rect.
     std::sort(list.begin(), list.end(), [](const MonitorInfo& a, const MonitorInfo& b) {
-        return a.rect.left < b.rect.left;
+        if (a.rect.left != b.rect.left) return a.rect.left < b.rect.left;
+        if (a.rect.top != b.rect.top) return a.rect.top < b.rect.top;
+        if (a.rect.right != b.rect.right) return a.rect.right < b.rect.right;
+        return a.rect.bottom < b.rect.bottom;
     });
     return list;
 }
