@@ -8,12 +8,14 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <string>
 #include <vector>
 
 #include "AppState.h"
 #include "Config.h"
+#include "Log.h"
 #include "Protocol.h"
 
 #pragma comment(lib, "d2d1.lib")
@@ -183,7 +185,7 @@ static void paint(HWND hwnd) {
             b = (connected ? st.docName : b);
         badge = proto::utf8to16(b);
         for (const auto& s : st.strokes)
-            if (s.page == page) strokes.push_back(s);
+            if (s.page == page && s.tool != Tool::Eraser) strokes.push_back(s);
     }
 
     g_rt->BeginDraw();
@@ -336,7 +338,7 @@ void toggleFullscreen(HWND hwnd) {
     config::save(d);
 }
 
-static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+static LRESULT WndProcImpl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_PB_WB_DIRTY:
         case WM_PB_MODE:
@@ -393,6 +395,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             savePlacement(hwnd);
             discardDeviceResources();
             return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Guard so no C++ exception escapes the window procedure (0xC000041D).
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    try {
+        return WndProcImpl(hwnd, msg, wp, lp);
+    } catch (const std::exception& e) {
+        logp::line((std::string("Whiteboard WndProc exception: ") + e.what()).c_str());
+    } catch (...) {
+        logp::line(L"Whiteboard WndProc unknown exception");
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }

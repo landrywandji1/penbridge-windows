@@ -1,11 +1,13 @@
 #include "StatusWindow.h"
 
 #include <windows.h>
+#include <exception>
 #include <string>
 #include <vector>
 
 #include "AppState.h"
 #include "Config.h"
+#include "Log.h"
 #include "Monitors.h"
 #include "Protocol.h"
 #include "Qr.h"
@@ -147,7 +149,7 @@ static void paint(HWND hwnd) {
     EndPaint(hwnd, &ps);
 }
 
-static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+static LRESULT WndProcImpl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             g_fTitle = makeFont(40, FW_BOLD);
@@ -248,6 +250,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_fSmall) DeleteObject(g_fSmall);
             PostQuitMessage(0);
             return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Guard: no C++ exception may escape a window procedure (that crashes the
+// process with STATUS_FATAL_USER_CALLBACK_EXCEPTION, 0xC000041D).
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    try {
+        return WndProcImpl(hwnd, msg, wp, lp);
+    } catch (const std::exception& e) {
+        logp::line((std::string("StatusWindow WndProc exception: ") + e.what()).c_str());
+    } catch (...) {
+        logp::line(L"StatusWindow WndProc unknown exception");
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }

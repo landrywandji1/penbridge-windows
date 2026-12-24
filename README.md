@@ -96,8 +96,8 @@ coordinates normalized `0.0..1.0`.
 |-----------|---------|
 | A→PC | `{"t":"hello","code":"482917","device":"<model>","ver":"1.0.0"}` |
 | PC→A | `{"t":"welcome","pc":"<computername>","ver":"1.0.0"}` or `{"t":"deny","reason":"bad_code"}` |
-| A→PC | `{"t":"mode","mode":"whiteboard"}` \| `"graphics"` \| `"mirror"` |
-| A→PC | `{"t":"stroke_start","id":123,"tool":"pen","color":"#111111","page":0}` (tool: `pen`\|`marker`\|`highlighter`) |
+| A→PC | `{"t":"mode","mode":"home"}` \| `"whiteboard"` \| `"graphics"` \| `"mirror"` (any non-mirror value stops mirror capture) |
+| A→PC | `{"t":"stroke_start","id":123,"tool":"pen","color":"#111111","page":0}` (tool: `pen`\|`marker`\|`highlighter`\|`eraser`) |
 | A→PC | `{"t":"pts","id":123,"p":[[x,y,pressure],…]}` |
 | A→PC | `{"t":"stroke_end","id":123}` |
 | A→PC | `{"t":"clear","page":0}` · `{"t":"page","page":1}` · `{"t":"undo"}` |
@@ -108,6 +108,10 @@ coordinates normalized `0.0..1.0`.
 | A→PC | `{"t":"pen","phase":"hover\|down\|move\|up","x":0.5,"y":0.5,"pr":0.0,"tilt":0,"btn":0}` |
 | A→PC | `{"t":"mirror_monitor","index":0}` |
 | A→PC | `{"t":"ping","ts":<ms>}` → PC→A `{"t":"pong","ts":<ms>}` |
+
+The `eraser` tool streams like any other stroke but, instead of drawing,
+clears ink the eraser path passes over (ink only — never the page image). Redo
+is just a fresh `stroke_start`/`pts`/`stroke_end` re-sent with the same id.
 
 Stroke `pts` x,y are normalized within the **document page rect** (the
 letterboxed image) in document mode, or within the board draw area on the blank

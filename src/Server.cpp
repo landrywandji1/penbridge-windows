@@ -175,9 +175,13 @@ static bool dispatch(SOCKET sock, const json& j) {
 
     if (t == "mode") {
         std::string m = j.value("mode", "whiteboard");
+        // Accept "home", "whiteboard", "graphics", "mirror". "home" returns to
+        // the (idle) whiteboard receiver state. Any non-mirror mode stops the
+        // mirror capture: the video thread observes st.mode and closes its
+        // client when it is no longer Mode::Mirror.
         Mode newMode = (m == "graphics") ? Mode::Graphics
                      : (m == "mirror")   ? Mode::Mirror
-                                         : Mode::Whiteboard;
+                                         : Mode::Whiteboard;  // "whiteboard"/"home"/other
         { std::lock_guard<std::mutex> lk(st.mutex()); st.mode = newMode; }
         // Both graphics and mirror modes inject a synthetic pen.
         if (newMode == Mode::Graphics || newMode == Mode::Mirror)
@@ -198,14 +202,25 @@ static bool dispatch(SOCKET sock, const json& j) {
 
     // ---- Whiteboard drawing ----
     if (t == "stroke_start") {
-        Stroke s;
-        s.id = j.value("id", (long long)0);
-        s.page = j.value("page", 0);
+        long long id = j.value("id", (long long)0);
         std::string tool = j.value("tool", "pen");
+        if (tool == "eraser") {
+            // Track the active eraser; its points erase ink instead of drawing.
+            std::lock_guard<std::mutex> lk(st.mutex());
+            st.eraserActive = true;
+            st.eraserId = id;
+            return true;
+        }
+        Stroke s;
+        s.id = id;
+        s.page = j.value("page", 0);
         s.tool = (tool == "marker") ? Tool::Marker
                : (tool == "highlighter") ? Tool::Highlighter
                : Tool::Pen;
         s.rgb = proto::parseColor(j.value("color", "#111111"));
+        // A stroke_start for an id seen before (Android's redo) simply re-adds a
+        // fresh stroke; findStroke() returns the most-recent match, so later pts
+        // land on this new one.
         std::lock_guard<std::mutex> lk(st.mutex());
         st.strokes.push_back(std::move(s));
         return true;
@@ -213,6 +228,23 @@ static bool dispatch(SOCKET sock, const json& j) {
     if (t == "pts") {
         long long id = j.value("id", (long long)0);
         std::lock_guard<std::mutex> lk(st.mutex());
+        if (st.eraserActive && id == st.eraserId) {
+            // Eraser path: clear ink under each point (radius scales with pressure).
+            if (j.contains("p") && j["p"].is_array()) {
+                for (const auto& p : j["p"]) {
+                    if (p.is_array() && p.size() >= 2) {
+                        float x = p[0].get<float>();
+                        float y = p[1].get<float>();
+                        float pr = p.size() >= 3 ? p[2].get<float>() : 0.5f;
+                        if (pr < 0.f) pr = 0.f; if (pr > 1.f) pr = 1.f;
+                        float radius = 0.018f * (0.6f + pr);  // ~0.011..0.029 of page
+                        st.eraseAt(x, y, radius, st.currentPage);
+                    }
+                }
+            }
+            postWbDirty();
+            return true;
+        }
         Stroke* s = st.findStroke(id);
         if (s && j.contains("p") && j["p"].is_array()) {
             for (const auto& p : j["p"]) {
@@ -228,7 +260,10 @@ static bool dispatch(SOCKET sock, const json& j) {
         return true;
     }
     if (t == "stroke_end") {
-        return true;  // nothing to finalize
+        long long id = j.value("id", (long long)0);
+        std::lock_guard<std::mutex> lk(st.mutex());
+        if (st.eraserActive && id == st.eraserId) st.eraserActive = false;
+        return true;
     }
     if (t == "clear") {
         int page = j.value("page", 0);

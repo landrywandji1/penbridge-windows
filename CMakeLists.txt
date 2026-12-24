@@ -58,6 +58,7 @@ add_executable(PenBridge WIN32
     src/Config.cpp
     src/StatusWindow.cpp
     src/Qr.cpp
+    src/Log.cpp
     third_party/qrcodegen.cpp
     src/app.rc
 )

@@ -16,7 +16,7 @@
 #define WM_PB_AUTOUPDATE (WM_APP + 9)  // kick a silent update check (UI thread)
 
 enum class Mode { Whiteboard = 0, Graphics = 1, Mirror = 2 };
-enum class Tool { Pen = 0, Marker = 1, Highlighter = 2 };
+enum class Tool { Pen = 0, Marker = 1, Highlighter = 2, Eraser = 3 };
 
 struct Stroke {
     long long       id = 0;
@@ -68,6 +68,11 @@ public:
     bool        laserOn = false;
     float       laserX = 0.f, laserY = 0.f;
 
+    // Active eraser stroke (streamed like any stroke but erases instead of inks).
+    bool        eraserActive = false;
+    long long   eraserId = 0;
+    long long   nextEraseId = -1;   // negative ids for erase-split fragments
+
     // --- Document mode (PDF / image page bitmaps streamed from the tablet) ---
     bool          docMode = false;
     std::string   docName;
@@ -90,6 +95,10 @@ public:
     Stroke* findStroke(long long id);
     void    undoLast();
     void    clearPage(int page);
+    // Erase ink within radius r (normalized) of (x,y) on `page`, splitting any
+    // stroke the eraser passes through. Never touches eraser strokes or the page
+    // image (images are a separate layer).
+    void    eraseAt(float x, float y, float r, int page);
 
 private:
     AppState() = default;

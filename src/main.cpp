@@ -2,12 +2,14 @@
 #include <objbase.h>
 #include <commctrl.h>
 
+#include <exception>
 #include <random>
 #include <string>
 #include <thread>
 
 #include "AppState.h"
 #include "Config.h"
+#include "Log.h"
 #include "Protocol.h"
 #include "Server.h"
 #include "StatusWindow.h"
@@ -33,13 +35,17 @@ static std::string computerName() {
     return "PC";
 }
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+static int runApp(HINSTANCE hInst) {
+    // COM must be initialized before any WIC / Direct2D imaging use.
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    logp::line(L"CoInitializeEx done");
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
-    // Seed shared state.
-    config::Data cfg = config::load();
+    // Seed shared state. Config parsing tolerates a missing/garbage file.
+    config::Data cfg;
+    try { cfg = config::load(); }
+    catch (...) { logp::line(L"config::load threw; using defaults"); cfg = config::Data{}; }
     {
         AppState& st = AppState::get();
         std::lock_guard<std::mutex> lk(st.mutex());
@@ -50,15 +56,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         st.mirrorMonitorIndex = cfg.mirrorMonitorIndex;
         st.lanIp = server::lanIPv4();
     }
+    logp::line(L"state seeded");
 
     if (!statuswin::registerClass(hInst) || !whiteboard::registerClass(hInst)) {
+        logp::line(L"RegisterClass failed");
         MessageBoxW(nullptr, L"Failed to register window classes.", L"PenBridge",
                     MB_OK | MB_ICONERROR);
         return 1;
     }
 
     HWND status = statuswin::create(hInst);
+    logp::line(status ? L"status window created" : L"status window FAILED");
     HWND wb = whiteboard::create(hInst);
+    logp::line(wb ? L"whiteboard window created" : L"whiteboard window FAILED");
     if (!status || !wb) {
         MessageBoxW(nullptr, L"Failed to create the application windows.",
                     L"PenBridge", MB_OK | MB_ICONERROR);
@@ -69,6 +79,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     server::start(cfg.port);          // control channel (7788)
     video::start(cfg.port + 1);       // mirror video channel (7789)
+    logp::line(L"servers started; entering message loop");
 
     // Kick a silent update check shortly after launch (runs on the UI thread).
     std::thread([status]() {
@@ -76,7 +87,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (IsWindow(status)) PostMessageW(status, WM_PB_AUTOUPDATE, 0, 0);
     }).detach();
 
-    MSG msg;
+    MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
@@ -84,6 +95,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     video::stop();
     server::stop();
-    CoUninitialize();
+    if (SUCCEEDED(hrCo)) CoUninitialize();
+    logp::line(L"clean exit");
     return (int)msg.wParam;
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    logp::init();
+    try {
+        return runApp(hInst);
+    } catch (const std::exception& e) {
+        logp::line((std::string("FATAL: ") + e.what()).c_str());
+        MessageBoxA(nullptr, e.what(), "PenBridge - fatal error", MB_OK | MB_ICONERROR);
+        return 2;
+    } catch (...) {
+        logp::line(L"FATAL: unknown exception at top level");
+        MessageBoxW(nullptr, L"PenBridge hit a fatal error at startup.\n"
+                            L"See %APPDATA%\\PenBridge\\penbridge.log for details.",
+                    L"PenBridge - fatal error", MB_OK | MB_ICONERROR);
+        return 2;
+    }
 }
