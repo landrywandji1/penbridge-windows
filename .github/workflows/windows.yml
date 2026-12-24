@@ -1,0 +1,80 @@
+name: Build & Release (Windows)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout (full history for version code)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute version
+        id: ver
+        shell: pwsh
+        run: |
+          $n = (git rev-list --count HEAD).Trim()
+          "code=$n"      | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "name=1.0.$n"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v1.0.$n"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Version: 1.0.$n"
+
+      - name: Configure (CMake, MSVC, x64)
+        shell: pwsh
+        env:
+          PENBRIDGE_VERSION_CODE: ${{ steps.ver.outputs.code }}
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build (Release)
+        shell: pwsh
+        run: cmake --build build --config Release --parallel
+
+      - name: Package zip + version.json
+        id: pkg
+        shell: pwsh
+        run: |
+          $name = "${{ steps.ver.outputs.name }}"
+          $tag  = "${{ steps.ver.outputs.tag }}"
+          $exe  = "build/Release/PenBridge.exe"
+          if (!(Test-Path $exe)) { throw "PenBridge.exe not found at $exe" }
+          New-Item -ItemType Directory -Force dist  | Out-Null
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item $exe stage/
+          Copy-Item README.md stage/ -ErrorAction SilentlyContinue
+          $zip = "dist/PenBridge-$name.zip"
+          Compress-Archive -Path stage/* -DestinationPath $zip -Force
+          $url = "https://github.com/landrywandji1/penbridge-windows/releases/download/$tag/PenBridge-$name.zip"
+          $json = [ordered]@{
+            versionCode = [int]"${{ steps.ver.outputs.code }}"
+            versionName = $name
+            url         = $url
+            notes       = "Automated CI release of PenBridge $name."
+          } | ConvertTo-Json -Compress
+          Set-Content -Path dist/version.json -Value $json -NoNewline -Encoding utf8
+          Write-Host "version.json:"; Get-Content dist/version.json
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PenBridge-${{ steps.ver.outputs.name }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: PenBridge ${{ steps.ver.outputs.name }}
+          make_latest: "true"
+          files: |
+            dist/PenBridge-${{ steps.ver.outputs.name }}.zip
+            dist/version.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
