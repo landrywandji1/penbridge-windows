@@ -29,20 +29,34 @@ static std::thread         g_thread;
 static std::atomic<SOCKET> g_listen{INVALID_SOCKET};
 static std::atomic<SOCKET> g_client{INVALID_SOCKET};
 
-static const int kMaxLongSide = 1366;
-static const int kFrameIntervalMs = 45;   // ~22 fps cap
-static const float kJpegQuality = 0.6f;
+static const int kFrameIntervalMs = 50;   // ~20 fps cap
 
-// Capture the chosen monitor into a downscaled 32bpp BGRA buffer.
-static bool captureMonitor(int monIndex, std::vector<std::uint8_t>& bgra,
-                           int& outW, int& outH) {
+// Quality levels. level 0=High, 1=Medium, 2=Low.
+//   High:   native resolution capped at 2560 long side, JPEG q 0.85
+//   Medium: 1920 long side,                             JPEG q 0.75
+//   Low:    1280 long side,                             JPEG q 0.60
+// NOTE: this is an MJPEG path (one JPEG per frame) chosen for simplicity. A
+// future H.264 / Media Foundation encoder would deliver full native resolution
+// at a fraction of this bandwidth; MJPEG trades bandwidth for simplicity.
+static void levelParams(int level, int& longCap, float& jpeg) {
+    switch (level) {
+        case 2:  longCap = 1280; jpeg = 0.60f; break;   // Low
+        case 1:  longCap = 1920; jpeg = 0.75f; break;   // Medium
+        default: longCap = 2560; jpeg = 0.85f; break;   // High
+    }
+}
+
+// Capture the chosen monitor into a 32bpp BGRA buffer, downscaled so the long
+// side is at most longCap (HALFTONE filtering keeps the downscale crisp).
+static bool captureMonitor(int monIndex, int longCap,
+                           std::vector<std::uint8_t>& bgra, int& outW, int& outH) {
     RECT r = monitors::targetRect(monIndex);
     int sw = r.right - r.left, sh = r.bottom - r.top;
     if (sw <= 0 || sh <= 0) return false;
 
     double scale = 1.0;
     int longSide = sw > sh ? sw : sh;
-    if (longSide > kMaxLongSide) scale = (double)kMaxLongSide / longSide;
+    if (longCap > 0 && longSide > longCap) scale = (double)longCap / longSide;
     int dw = (int)(sw * scale); if (dw < 1) dw = 1;
     int dh = (int)(sh * scale); if (dh < 1) dh = 1;
 
@@ -91,10 +105,11 @@ static std::uint64_t frameHash(const std::vector<std::uint8_t>& b) {
     return h;
 }
 
-// JPEG-encode a BGRA buffer via WIC. Returns bytes, empty on failure.
+// JPEG-encode a BGRA buffer via WIC at the given quality. Returns bytes, empty
+// on failure.
 static std::vector<std::uint8_t> encodeJpeg(IWICImagingFactory* wic,
                                             const std::vector<std::uint8_t>& bgra,
-                                            int w, int h) {
+                                            int w, int h, float quality) {
     std::vector<std::uint8_t> out;
     if (!wic) return out;
 
@@ -120,7 +135,7 @@ static std::vector<std::uint8_t> encodeJpeg(IWICImagingFactory* wic,
 
     PROPBAG2 opt{};
     opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
-    VARIANT v{}; v.vt = VT_R4; v.fltVal = kJpegQuality;
+    VARIANT v{}; v.vt = VT_R4; v.fltVal = quality;
     props->Write(1, &opt, &v);
 
     if (FAILED(frame->Initialize(props.Get()))) return out;
@@ -173,25 +188,72 @@ static void streamToClient(SOCKET cs, IWICImagingFactory* wic) {
     std::uint64_t lastHash = 0;
     std::vector<std::uint8_t> bgra;
 
+    // Adaptive (Auto) state. level: 0=High, 1=Medium, 2=Low. Start at Medium and
+    // let the loop climb to High on a fast link or fall to Low on a slow one.
+    int  level = 1;
+    int  consecutiveGood = 0;   // frames sent comfortably under budget
+    int  framesSinceChange = 0; // cooldown so levels don't oscillate
+    const int   kBudgetMs = kFrameIntervalMs;         // one frame's send budget
+    const DWORD kRttDownMs = 180;                      // RTT that biases downward
+    const int   kStepUpStreak = 18;                    // ~1s of good frames
+    const int   kCooldown = 18;                        // min frames between changes
+
     while (g_running.load()) {
-        Mode mode; int mon;
+        Mode mode; int mon; int qmode; int rtt;
         {
             std::lock_guard<std::mutex> lk(st.mutex());
             mode = st.mode;
             mon = st.mirrorMonitorIndex;
+            qmode = st.mirrorQuality;   // 0=Auto,1=High,2=Medium,3=Low
+            rtt = st.latencyMs;
         }
         // Close the video client when the control channel leaves mirror mode.
         if (mode != Mode::Mirror) break;
 
+        bool autoMode = (qmode == 0);
+        int effLevel = autoMode ? level : (qmode - 1);   // 1->0,2->1,3->2
+        if (effLevel < 0) effLevel = 0;
+        if (effLevel > 2) effLevel = 2;
+
+        // Publish the live level for the status window ("Auto (High)" etc.).
+        { std::lock_guard<std::mutex> lk(st.mutex()); st.mirrorActiveLevel = effLevel; }
+
+        int longCap; float jpegQ;
+        levelParams(effLevel, longCap, jpegQ);
+
         DWORD t0 = GetTickCount();
         int w = 0, h = 0;
-        if (captureMonitor(mon, bgra, w, h)) {
+        if (captureMonitor(mon, longCap, bgra, w, h)) {
             std::uint64_t hsh = frameHash(bgra);
             if (hsh != lastHash) {            // skip unchanged frames
                 lastHash = hsh;
-                std::vector<std::uint8_t> jpeg = encodeJpeg(wic, bgra, w, h);
+                std::vector<std::uint8_t> jpeg = encodeJpeg(wic, bgra, w, h, jpegQ);
                 if (!jpeg.empty()) {
-                    if (!sendFrame(cs, jpeg)) break;  // client gone
+                    // One frame at a time: time how long the full send takes.
+                    DWORD s0 = GetTickCount();
+                    if (!sendFrame(cs, jpeg)) break;   // client gone
+                    DWORD sendMs = GetTickCount() - s0;
+
+                    if (autoMode) {
+                        ++framesSinceChange;
+                        bool rttBad = (rtt >= 0 && (DWORD)rtt >= kRttDownMs);
+                        if ((int)sendMs > kBudgetMs || rttBad) {
+                            // Link can't sustain target fps here: step down.
+                            consecutiveGood = 0;
+                            if (level < 2 && framesSinceChange >= 5) {
+                                ++level; framesSinceChange = 0;
+                            }
+                        } else if ((int)sendMs < kBudgetMs / 2 && !rttBad) {
+                            // Comfortably under budget: step up after a good streak.
+                            if (++consecutiveGood >= kStepUpStreak &&
+                                framesSinceChange >= kCooldown) {
+                                if (level > 0) { --level; framesSinceChange = 0; }
+                                consecutiveGood = 0;
+                            }
+                        } else {
+                            consecutiveGood = 0;
+                        }
+                    }
                 }
             }
         }

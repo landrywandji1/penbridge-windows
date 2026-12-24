@@ -56,6 +56,7 @@ Data load() {
     d.port = geti("port", d.port);
     d.targetMonitorIndex = geti("targetMonitor", d.targetMonitorIndex);
     d.mirrorMonitorIndex = geti("mirrorMonitor", d.mirrorMonitorIndex);
+    d.mirrorQuality = geti("mirrorQuality", d.mirrorQuality);
     d.wbX = geti("wbX", d.wbX);
     d.wbY = geti("wbY", d.wbY);
     d.wbW = geti("wbW", d.wbW);
@@ -74,6 +75,7 @@ void save(const Data& d) {
     out << "port=" << d.port << "\n";
     out << "targetMonitor=" << d.targetMonitorIndex << "\n";
     out << "mirrorMonitor=" << d.mirrorMonitorIndex << "\n";
+    out << "mirrorQuality=" << d.mirrorQuality << "\n";
     out << "wbX=" << d.wbX << "\n";
     out << "wbY=" << d.wbY << "\n";
     out << "wbW=" << d.wbW << "\n";

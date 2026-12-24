@@ -85,6 +85,8 @@ public:
 
     // --- Mirror mode settings ---
     int         mirrorMonitorIndex = -1;  // which monitor to mirror/inject onto
+    int         mirrorQuality = 0;        // 0=Auto, 1=High, 2=Medium, 3=Low
+    int         mirrorActiveLevel = 0;    // live level in use: 0=High,1=Medium,2=Low
     bool        videoClientConnected = false;
 
     // --- Window handles (set by UI thread) ---

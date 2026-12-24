@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "AppState.h"
+#include "Log.h"
 #include "PenInject.h"
 #include "Protocol.h"
 #include "version.h"
@@ -183,11 +184,15 @@ static bool dispatch(SOCKET sock, const json& j) {
                      : (m == "mirror")   ? Mode::Mirror
                                          : Mode::Whiteboard;  // "whiteboard"/"home"/other
         { std::lock_guard<std::mutex> lk(st.mutex()); st.mode = newMode; }
-        // Both graphics and mirror modes inject a synthetic pen.
-        if (newMode == Mode::Graphics || newMode == Mode::Mirror)
+        // Both graphics and mirror modes inject a synthetic pen: create the
+        // synthetic pointer device now (not at startup).
+        if (newMode == Mode::Graphics || newMode == Mode::Mirror) {
+            logp::line(newMode == Mode::Mirror ? L"mode=mirror: ensuring pen device"
+                                               : L"mode=graphics: ensuring pen device");
             peninject::ensureDevice();
-        else
+        } else {
             peninject::destroyDevice();
+        }
         postModeChanged();
         postStatus();
         return true;
@@ -341,15 +346,24 @@ static bool dispatch(SOCKET sock, const json& j) {
           : (phase == "down")  ? peninject::Phase::Down
           : (phase == "up")    ? peninject::Phase::Up
                                : peninject::Phase::Move;
-        int target;
+        int target; Mode curMode;
         {
             std::lock_guard<std::mutex> lk(st.mutex());
-            // Mirror mode injects onto the mirrored monitor; graphics mode onto
-            // the configured target monitor.
+            curMode = st.mode;
+            // Mirror and graphics modes share the SAME injection path; only the
+            // target monitor differs (mirror -> mirrored monitor).
             target = (st.mode == Mode::Mirror) ? st.mirrorMonitorIndex
                                                : st.targetMonitorIndex;
         }
-        peninject::inject(ph, x, y, pr, tilt, target);
+        // Inject in graphics and mirror modes. (Ensure the device exists even if
+        // the mode message was missed.)
+        if (curMode == Mode::Graphics || curMode == Mode::Mirror) {
+            peninject::ensureDevice();
+            peninject::inject(ph, x, y, pr, tilt, target);
+        } else {
+            // Unexpected in whiteboard mode; note it once-ish.
+            logp::line(L"pen event ignored (not in graphics/mirror mode)");
+        }
         return true;
     }
 

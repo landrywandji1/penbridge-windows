@@ -125,10 +125,30 @@ Continuous frames while mirroring, each framed as:
 [uint32 big-endian length][jpeg bytes]
 ```
 
-Frames are capped at ~22 fps, downscaled to a max long side of 1366 px, encoded
-as JPEG (quality ~60), and unchanged frames are skipped. Capture uses GDI
-`StretchBlt` for v1; DXGI Desktop Duplication and H.264 are noted as future
-optimizations.
+Frames are capped at ~20 fps, unchanged frames are skipped, and `TCP_NODELAY`
+is set. Capture uses GDI `StretchBlt` with `HALFTONE` filtering for crisp
+downscaling.
+
+**Quality / resolution** is selectable in the status window and persisted to
+`config.ini`:
+
+| Level | Resolution cap (long side) | JPEG quality |
+|-------|---------------------------|--------------|
+| High   | native, capped at 2560 px | ~0.85 |
+| Medium | 1920 px                   | ~0.75 |
+| Low    | 1280 px                   | ~0.60 |
+| **Auto** (default) | adapts between the three levels | — |
+
+**Auto** measures how long each frame's `send()` takes (one frame is captured,
+encoded and fully sent before the next is grabbed — no unbounded queue) and uses
+ping RTT as a secondary signal. If frames can't be sent within the ~20 fps budget
+(or RTT climbs past ~180 ms) it steps down a level; after ~18 comfortable frames
+it steps up, with a cooldown so it doesn't oscillate. The status window shows the
+live level, e.g. "Auto (High)". Picking High/Medium/Low pins that level.
+
+> **Future:** an H.264 / Media Foundation encoder would give full native
+> resolution at a fraction of this bandwidth. This MJPEG path trades bandwidth
+> for implementation simplicity.
 
 ## License / third-party
 

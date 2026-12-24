@@ -25,6 +25,7 @@ static const wchar_t* kClass = L"PenBridgeStatus";
 #define IDC_UPDATE    1004
 #define IDC_STOP      1005
 #define IDC_MIRRORMON 1006
+#define IDC_MIRRORQ   1007
 
 static HFONT g_fTitle = nullptr, g_fCode = nullptr, g_fNorm = nullptr, g_fSmall = nullptr;
 static std::vector<MonitorInfo> g_mons;
@@ -105,14 +106,26 @@ static void paint(HWND hwnd) {
     }
     drawLabelValue(hdc, x, y, L"CONNECTION", connStr, connCol);
 
-    bool videoClient;
-    { std::lock_guard<std::mutex> lk(st.mutex()); videoClient = st.videoClientConnected; }
+    bool videoClient; int qmode, activeLevel;
+    {
+        std::lock_guard<std::mutex> lk(st.mutex());
+        videoClient = st.videoClientConnected;
+        qmode = st.mirrorQuality;
+        activeLevel = st.mirrorActiveLevel;
+    }
+    auto levelName = [](int l) -> const wchar_t* {
+        return l == 2 ? L"Low" : l == 1 ? L"Medium" : L"High";
+    };
     std::wstring modeStr;
     switch (mode) {
         case Mode::Graphics: modeStr = L"Graphics tablet (pen injection)"; break;
         case Mode::Mirror:
             modeStr = L"Mirror (desktop \x2192 tablet)";
             modeStr += videoClient ? L"  \x25CF streaming" : L"  (no video client)";
+            if (videoClient) {
+                if (qmode == 0) modeStr += std::wstring(L"  \x2014 Auto (") + levelName(activeLevel) + L")";
+                else modeStr += std::wstring(L"  \x2014 ") + levelName(qmode - 1);
+            }
             break;
         default: modeStr = L"Whiteboard / document"; break;
     }
@@ -144,7 +157,8 @@ static void paint(HWND hwnd) {
     SetTextColor(hdc, RGB(120, 120, 130));
     SelectObject(hdc, g_fSmall);
     TextOutW(hdc, x, 300, L"GRAPHICS-MODE TARGET MONITOR", 28);
-    TextOutW(hdc, x, 360, L"MIRROR-MODE MONITOR TO SHARE", 28);
+    TextOutW(hdc, x, 354, L"MIRROR-MODE MONITOR TO SHARE", 28);
+    TextOutW(hdc, x, 408, L"MIRROR QUALITY / RESOLUTION", 27);
 
     EndPaint(hwnd, &ps);
 }
@@ -166,9 +180,25 @@ static LRESULT WndProcImpl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             HWND mcombo = CreateWindowExW(0, L"COMBOBOX", nullptr,
                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                24, 380, 430, 200, hwnd, (HMENU)IDC_MIRRORMON, hInst, nullptr);
+                24, 374, 430, 200, hwnd, (HMENU)IDC_MIRRORMON, hInst, nullptr);
             SendMessageW(mcombo, WM_SETFONT, (WPARAM)g_fSmall, TRUE);
             populateMonitorCombo(mcombo, true);
+
+            HWND qcombo = CreateWindowExW(0, L"COMBOBOX", nullptr,
+                WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+                24, 428, 430, 200, hwnd, (HMENU)IDC_MIRRORQ, hInst, nullptr);
+            SendMessageW(qcombo, WM_SETFONT, (WPARAM)g_fSmall, TRUE);
+            SendMessageW(qcombo, CB_ADDSTRING, 0, (LPARAM)L"Auto (adapts to network)");
+            SendMessageW(qcombo, CB_ADDSTRING, 0, (LPARAM)L"High (native \x2264 2560px, best)");
+            SendMessageW(qcombo, CB_ADDSTRING, 0, (LPARAM)L"Medium (1920px)");
+            SendMessageW(qcombo, CB_ADDSTRING, 0, (LPARAM)L"Low (1280px, weak Wi-Fi)");
+            {
+                AppState& st = AppState::get();
+                int q;
+                { std::lock_guard<std::mutex> lk(st.mutex()); q = st.mirrorQuality; }
+                if (q < 0 || q > 3) q = 0;
+                SendMessageW(qcombo, CB_SETCURSEL, q, 0);
+            }
 
             auto mkBtn = [&](int id, const wchar_t* text, int bx, int by, int bw) {
                 HWND b = CreateWindowExW(0, L"BUTTON", text,
@@ -176,10 +206,10 @@ static LRESULT WndProcImpl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     bx, by, bw, 34, hwnd, (HMENU)(INT_PTR)id, hInst, nullptr);
                 SendMessageW(b, WM_SETFONT, (WPARAM)g_fSmall, TRUE);
             };
-            mkBtn(IDC_SHOW,   L"Show receiver window", 24, 436, 205);
-            mkBtn(IDC_FULL,   L"Fullscreen receiver",  239, 436, 215);
-            mkBtn(IDC_UPDATE, L"Check for updates",     24, 478, 205);
-            mkBtn(IDC_STOP,   L"Stop PenBridge",        239, 478, 215);
+            mkBtn(IDC_SHOW,   L"Show receiver window", 24, 486, 205);
+            mkBtn(IDC_FULL,   L"Fullscreen receiver",  239, 486, 215);
+            mkBtn(IDC_UPDATE, L"Check for updates",     24, 528, 205);
+            mkBtn(IDC_STOP,   L"Stop PenBridge",        239, 528, 215);
 
             SetTimer(hwnd, 1, 1000, nullptr);  // refresh latency display
             return 0;
@@ -219,6 +249,17 @@ static LRESULT WndProcImpl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 config::Data d = config::load();
                 d.mirrorMonitorIndex = target;
                 config::save(d);
+                return 0;
+            }
+            if (id == IDC_MIRRORQ && HIWORD(wp) == CBN_SELCHANGE) {
+                int sel = (int)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0);
+                if (sel < 0 || sel > 3) sel = 0;  // 0=Auto,1=High,2=Medium,3=Low
+                AppState& st = AppState::get();
+                { std::lock_guard<std::mutex> lk(st.mutex()); st.mirrorQuality = sel; }
+                config::Data d = config::load();
+                d.mirrorQuality = sel;
+                config::save(d);
+                InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
             if (id == IDC_SHOW) {
@@ -280,7 +321,7 @@ bool registerClass(HINSTANCE hInst) {
 }
 
 HWND create(HINSTANCE hInst) {
-    RECT r{0, 0, 480, 536};
+    RECT r{0, 0, 480, 590};
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&r, style, FALSE);
     HWND hwnd = CreateWindowExW(0, kClass, L"PenBridge", style,
