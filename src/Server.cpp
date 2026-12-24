@@ -1,0 +1,441 @@
+#include "Server.h"
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <windows.h>
+
+#include <atomic>
+#include <chrono>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "AppState.h"
+#include "PenInject.h"
+#include "Protocol.h"
+#include "version.h"
+#include "nlohmann/json.hpp"
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "iphlpapi.lib")
+
+using nlohmann::json;
+
+namespace server {
+
+static std::atomic<bool> g_running{false};
+static std::thread       g_thread;
+static std::atomic<SOCKET> g_listen{INVALID_SOCKET};
+static std::atomic<SOCKET> g_client{INVALID_SOCKET};
+
+// --- helpers ------------------------------------------------------------
+
+static long long epochMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch())
+        .count();
+}
+
+static void postStatus() {
+    AppState& st = AppState::get();
+    if (st.hwndStatus) PostMessageW(st.hwndStatus, WM_PB_STATUS, 0, 0);
+}
+static void postWbDirty() {
+    AppState& st = AppState::get();
+    if (st.hwndWhiteboard) PostMessageW(st.hwndWhiteboard, WM_PB_WB_DIRTY, 0, 0);
+}
+static void postModeChanged() {
+    AppState& st = AppState::get();
+    if (st.hwndStatus) PostMessageW(st.hwndStatus, WM_PB_MODE, 0, 0);
+    if (st.hwndWhiteboard) PostMessageW(st.hwndWhiteboard, WM_PB_MODE, 0, 0);
+}
+
+static bool sendAll(SOCKET s, const std::string& data) {
+    size_t sent = 0;
+    while (sent < data.size()) {
+        int n = send(s, data.data() + sent, (int)(data.size() - sent), 0);
+        if (n == SOCKET_ERROR) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+// Minimal base64 decoder (RFC 4648, ignores whitespace).
+static std::vector<std::uint8_t> base64Decode(const std::string& in) {
+    static int T[256];
+    static bool init = false;
+    if (!init) {
+        for (int i = 0; i < 256; ++i) T[i] = -1;
+        const char* a =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i) T[(unsigned char)a[i]] = i;
+        init = true;
+    }
+    std::vector<std::uint8_t> out;
+    int val = 0, bits = -8;
+    for (unsigned char c : in) {
+        if (c == '=' ) break;
+        int d = T[c];
+        if (d < 0) continue;  // skip non-base64 (newlines, etc.)
+        val = (val << 6) | d;
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back((std::uint8_t)((val >> bits) & 0xFF));
+            bits -= 8;
+        }
+    }
+    return out;
+}
+
+// --- LAN IPv4 discovery -------------------------------------------------
+
+std::string lanIPv4() {
+    std::string best = "0.0.0.0";
+    ULONG bufLen = 16 * 1024;
+    std::vector<char> buf(bufLen);
+    auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                  GAA_FLAG_SKIP_DNS_SERVER;
+    DWORD r = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen);
+    if (r == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(bufLen);
+        addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        r = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &bufLen);
+    }
+    if (r != NO_ERROR) return best;
+
+    for (auto* a = addrs; a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp) continue;
+        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+            auto* sa = reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr);
+            if (sa->sin_family != AF_INET) continue;
+            char ip[INET_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET, &sa->sin_addr, ip, sizeof(ip));
+            std::string s = ip;
+            if (s.rfind("169.254.", 0) == 0) continue;  // link-local
+            if (s == "127.0.0.1") continue;
+            // Prefer a private-range address.
+            if (s.rfind("192.168.", 0) == 0 || s.rfind("10.", 0) == 0 ||
+                s.rfind("172.", 0) == 0) {
+                return s;
+            }
+            best = s;
+        }
+    }
+    return best;
+}
+
+// --- message dispatch ---------------------------------------------------
+
+// Returns false to close the connection (denied pairing).
+static bool dispatch(SOCKET sock, const json& j) {
+    AppState& st = AppState::get();
+    std::string t = j.value("t", "");
+
+    if (t == "hello") {
+        std::string code = j.value("code", "");
+        std::string dev = j.value("device", "?");
+        std::string ver = j.value("ver", "?");
+        bool ok;
+        {
+            std::lock_guard<std::mutex> lk(st.mutex());
+            ok = (code == st.pairingCode);
+            if (ok) {
+                st.connected = true;
+                st.deviceName = dev;
+                st.clientVer = ver;
+                st.latencyMs = 0;
+            }
+        }
+        if (!ok) {
+            sendAll(sock, proto::denyLine("bad_code"));
+            return false;
+        }
+        std::string pc;
+        { std::lock_guard<std::mutex> lk(st.mutex()); pc = st.pcName; }
+        sendAll(sock, proto::welcomeLine(pc, PENBRIDGE_VERSION_NAME));
+        postStatus();
+        return true;
+    }
+
+    if (t == "ping") {
+        long long ts = j.value("ts", (long long)0);
+        sendAll(sock, proto::pongLine(ts));
+        // One-way latency estimate (assumes LAN clocks are roughly NTP-synced).
+        long long now = epochMs();
+        long long lat = now - ts;
+        if (lat < 0) lat = 0;
+        if (lat > 100000) lat = -1;  // clocks not comparable -> unknown
+        { std::lock_guard<std::mutex> lk(st.mutex()); st.latencyMs = (int)lat; }
+        postStatus();
+        return true;
+    }
+
+    if (t == "mode") {
+        std::string m = j.value("mode", "whiteboard");
+        Mode newMode = (m == "graphics") ? Mode::Graphics
+                     : (m == "mirror")   ? Mode::Mirror
+                                         : Mode::Whiteboard;
+        { std::lock_guard<std::mutex> lk(st.mutex()); st.mode = newMode; }
+        // Both graphics and mirror modes inject a synthetic pen.
+        if (newMode == Mode::Graphics || newMode == Mode::Mirror)
+            peninject::ensureDevice();
+        else
+            peninject::destroyDevice();
+        postModeChanged();
+        postStatus();
+        return true;
+    }
+
+    if (t == "mirror_monitor") {
+        int idx = j.value("index", -1);
+        { std::lock_guard<std::mutex> lk(st.mutex()); st.mirrorMonitorIndex = idx; }
+        postStatus();
+        return true;
+    }
+
+    // ---- Whiteboard drawing ----
+    if (t == "stroke_start") {
+        Stroke s;
+        s.id = j.value("id", (long long)0);
+        s.page = j.value("page", 0);
+        std::string tool = j.value("tool", "pen");
+        s.tool = (tool == "marker") ? Tool::Marker
+               : (tool == "highlighter") ? Tool::Highlighter
+               : Tool::Pen;
+        s.rgb = proto::parseColor(j.value("color", "#111111"));
+        std::lock_guard<std::mutex> lk(st.mutex());
+        st.strokes.push_back(std::move(s));
+        return true;
+    }
+    if (t == "pts") {
+        long long id = j.value("id", (long long)0);
+        std::lock_guard<std::mutex> lk(st.mutex());
+        Stroke* s = st.findStroke(id);
+        if (s && j.contains("p") && j["p"].is_array()) {
+            for (const auto& p : j["p"]) {
+                if (p.is_array() && p.size() >= 2) {
+                    float x = p[0].get<float>();
+                    float y = p[1].get<float>();
+                    float pr = p.size() >= 3 ? p[2].get<float>() : 0.5f;
+                    s->pts.push_back({x, y, pr});
+                }
+            }
+        }
+        postWbDirty();
+        return true;
+    }
+    if (t == "stroke_end") {
+        return true;  // nothing to finalize
+    }
+    if (t == "clear") {
+        int page = j.value("page", 0);
+        { std::lock_guard<std::mutex> lk(st.mutex()); st.clearPage(page); }
+        postWbDirty();
+        return true;
+    }
+    if (t == "undo") {
+        { std::lock_guard<std::mutex> lk(st.mutex()); st.undoLast(); }
+        postWbDirty();
+        return true;
+    }
+    if (t == "page") {
+        int page = j.value("page", 0);
+        { std::lock_guard<std::mutex> lk(st.mutex()); st.currentPage = page; }
+        postWbDirty();
+        return true;
+    }
+    if (t == "laser") {
+        std::lock_guard<std::mutex> lk(st.mutex());
+        st.laserOn = true;
+        st.laserX = j.value("x", 0.5f);
+        st.laserY = j.value("y", 0.5f);
+        postWbDirty();
+        return true;
+    }
+    if (t == "laser_off") {
+        { std::lock_guard<std::mutex> lk(st.mutex()); st.laserOn = false; }
+        postWbDirty();
+        return true;
+    }
+
+    // ---- Document mode (PDF / image page bitmaps) ----
+    if (t == "doc_open") {
+        std::lock_guard<std::mutex> lk(st.mutex());
+        st.docMode = true;
+        st.docName = j.value("name", "");
+        st.docPages = j.value("pages", 0);
+        st.currentPage = 0;
+        postWbDirty();
+        return true;
+    }
+    if (t == "doc_page") {
+        int page = j.value("page", 0);
+        DocPage dp;
+        dp.w = j.value("w", 0);
+        dp.h = j.value("h", 0);
+        std::string b64 = j.value("img", "");
+        dp.jpeg = base64Decode(b64);
+        std::lock_guard<std::mutex> lk(st.mutex());
+        dp.stamp = ++st.docStampSeq;
+        st.docPageCache[page] = std::move(dp);
+        postWbDirty();
+        return true;
+    }
+    if (t == "doc_close") {
+        std::lock_guard<std::mutex> lk(st.mutex());
+        st.docMode = false;
+        st.docPageCache.clear();
+        st.docName.clear();
+        st.docPages = 0;
+        postWbDirty();
+        return true;
+    }
+
+    // ---- Graphics-tablet pen injection ----
+    if (t == "pen") {
+        std::string phase = j.value("phase", "move");
+        float x = j.value("x", 0.5f);
+        float y = j.value("y", 0.5f);
+        float pr = j.value("pr", 0.0f);
+        int tilt = j.value("tilt", 0);
+        peninject::Phase ph =
+            (phase == "hover") ? peninject::Phase::Hover
+          : (phase == "down")  ? peninject::Phase::Down
+          : (phase == "up")    ? peninject::Phase::Up
+                               : peninject::Phase::Move;
+        int target;
+        {
+            std::lock_guard<std::mutex> lk(st.mutex());
+            // Mirror mode injects onto the mirrored monitor; graphics mode onto
+            // the configured target monitor.
+            target = (st.mode == Mode::Mirror) ? st.mirrorMonitorIndex
+                                               : st.targetMonitorIndex;
+        }
+        peninject::inject(ph, x, y, pr, tilt, target);
+        return true;
+    }
+
+    return true;  // unknown message: ignore
+}
+
+// --- client loop --------------------------------------------------------
+
+static void handleClient(SOCKET sock) {
+    DWORD tv = 500;  // ms recv timeout so we can observe g_running
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+
+    std::string buf;
+    buf.reserve(64 * 1024);
+    char tmp[16 * 1024];
+
+    while (g_running.load()) {
+        int n = recv(sock, tmp, sizeof(tmp), 0);
+        if (n == 0) break;  // peer closed
+        if (n == SOCKET_ERROR) {
+            int e = WSAGetLastError();
+            if (e == WSAETIMEDOUT || e == WSAEWOULDBLOCK) continue;
+            break;
+        }
+        buf.append(tmp, (size_t)n);
+
+        size_t nl;
+        while ((nl = buf.find('\n')) != std::string::npos) {
+            std::string line = buf.substr(0, nl);
+            buf.erase(0, nl + 1);
+            if (line.empty()) continue;
+            json j;
+            try {
+                j = json::parse(line);
+            } catch (...) {
+                continue;  // skip malformed line
+            }
+            if (!dispatch(sock, j)) {
+                return;  // denied
+            }
+        }
+        if (buf.size() > 16 * 1024 * 1024) buf.clear();  // guard runaway
+    }
+}
+
+// --- accept loop --------------------------------------------------------
+
+static void run(int port) {
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
+
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls == INVALID_SOCKET) { WSACleanup(); return; }
+    g_listen = ls;
+
+    BOOL reuse = TRUE;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((u_short)port);
+    if (bind(ls, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
+        closesocket(ls); g_listen = INVALID_SOCKET; WSACleanup(); return;
+    }
+    if (listen(ls, 1) == SOCKET_ERROR) {
+        closesocket(ls); g_listen = INVALID_SOCKET; WSACleanup(); return;
+    }
+
+    while (g_running.load()) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(ls, &rfds);
+        timeval to{0, 500 * 1000};
+        int sel = select(0, &rfds, nullptr, nullptr, &to);
+        if (sel <= 0) continue;
+        if (!FD_ISSET(ls, &rfds)) continue;
+
+        SOCKET cs = accept(ls, nullptr, nullptr);
+        if (cs == INVALID_SOCKET) continue;
+        g_client = cs;
+
+        handleClient(cs);
+
+        // Client gone: reset live status.
+        {
+            AppState& st = AppState::get();
+            std::lock_guard<std::mutex> lk(st.mutex());
+            st.connected = false;
+            st.deviceName.clear();
+            st.latencyMs = -1;
+            st.laserOn = false;
+        }
+        peninject::destroyDevice();
+        postStatus();
+        postWbDirty();
+
+        closesocket(cs);
+        g_client = INVALID_SOCKET;
+    }
+
+    closesocket(ls);
+    g_listen = INVALID_SOCKET;
+    WSACleanup();
+}
+
+bool start(int port) {
+    if (g_running.load()) return false;
+    g_running = true;
+    g_thread = std::thread(run, port);
+    return true;
+}
+
+void stop() {
+    if (!g_running.load()) return;
+    g_running = false;
+    SOCKET c = g_client.exchange(INVALID_SOCKET);
+    if (c != INVALID_SOCKET) closesocket(c);
+    SOCKET l = g_listen.exchange(INVALID_SOCKET);
+    if (l != INVALID_SOCKET) closesocket(l);
+    if (g_thread.joinable()) g_thread.join();
+}
+
+}  // namespace server
