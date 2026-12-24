@@ -27,15 +27,20 @@ jobs:
           "tag=v1.0.$n"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Version: 1.0.$n"
 
-      - name: Configure (CMake, MSVC, x64)
+      - name: Set up MSVC (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure (CMake, Ninja, MSVC)
         shell: pwsh
         env:
           PENBRIDGE_VERSION_CODE: ${{ steps.ver.outputs.code }}
-        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build (Release)
         shell: pwsh
-        run: cmake --build build --config Release --parallel
+        run: cmake --build build --parallel
 
       - name: Package zip + version.json
         id: pkg
@@ -43,7 +48,7 @@ jobs:
         run: |
           $name = "${{ steps.ver.outputs.name }}"
           $tag  = "${{ steps.ver.outputs.tag }}"
-          $exe  = "build/Release/PenBridge.exe"
+          $exe  = "build/PenBridge.exe"
           if (!(Test-Path $exe)) { throw "PenBridge.exe not found at $exe" }
           New-Item -ItemType Directory -Force dist  | Out-Null
           New-Item -ItemType Directory -Force stage | Out-Null
