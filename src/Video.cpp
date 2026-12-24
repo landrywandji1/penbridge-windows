@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "AppState.h"
+#include "Log.h"
 #include "Monitors.h"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -180,10 +181,21 @@ static bool sendFrame(SOCKET s, const std::vector<std::uint8_t>& jpeg) {
     return sendAll(s, jpeg.data(), jpeg.size());
 }
 
+// True if a new connection is waiting on the listen socket (so we can preempt a
+// stale video client when the tablet reconnects and re-enters mirror).
+static bool listenHasPending() {
+    SOCKET ls = g_listen.load();
+    if (ls == INVALID_SOCKET) return false;
+    fd_set rfds; FD_ZERO(&rfds); FD_SET(ls, &rfds);
+    timeval to{0, 0};
+    return select(0, &rfds, nullptr, nullptr, &to) > 0 && FD_ISSET(ls, &rfds);
+}
+
 static void streamToClient(SOCKET cs, IWICImagingFactory* wic) {
     AppState& st = AppState::get();
     { std::lock_guard<std::mutex> lk(st.mutex()); st.videoClientConnected = true; }
     if (st.hwndStatus) PostMessageW(st.hwndStatus, WM_PB_STATUS, 0, 0);
+    logp::line(L"video: client connected (mirror streaming)");
 
     std::uint64_t lastHash = 0;
     std::vector<std::uint8_t> bgra;
@@ -209,6 +221,9 @@ static void streamToClient(SOCKET cs, IWICImagingFactory* wic) {
         }
         // Close the video client when the control channel leaves mirror mode.
         if (mode != Mode::Mirror) break;
+        // Preempt: a reconnecting tablet opens a fresh video socket — drop this
+        // (possibly stale) one so run() can accept the new client.
+        if (listenHasPending()) { logp::line(L"video: new client pending, dropping current"); break; }
 
         bool autoMode = (qmode == 0);
         int effLevel = autoMode ? level : (qmode - 1);   // 1->0,2->1,3->2
@@ -264,6 +279,7 @@ static void streamToClient(SOCKET cs, IWICImagingFactory* wic) {
 
     { std::lock_guard<std::mutex> lk(st.mutex()); st.videoClientConnected = false; }
     if (st.hwndStatus) PostMessageW(st.hwndStatus, WM_PB_STATUS, 0, 0);
+    logp::line(L"video: client disconnected");
 }
 
 static void run(int port) {

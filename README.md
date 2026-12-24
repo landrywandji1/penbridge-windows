@@ -65,6 +65,12 @@ A fresh 6-digit code is generated each launch and shown on screen (and in the
 QR). The tablet must present the matching code in its `hello` message or the PC
 rejects the connection. This keeps a stranger on the same Wi‑Fi from connecting.
 
+**Reconnecting:** the PC keeps listening after a tablet disconnects. When the
+tablet's connection drops (sleep, Wi‑Fi blip) it reconnects and re-sends `hello`
+with the same code; the PC drops the stale connection, resets per-session state
+(stops any mirror capture, returns to idle) and resumes. Only one tablet is
+served at a time — a newly connecting tablet takes over from the previous one.
+
 ## Updates
 
 **Help → Check for updates** (button on the status window) asks GitHub for

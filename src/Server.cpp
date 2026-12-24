@@ -382,47 +382,34 @@ static bool dispatch(SOCKET sock, const json& j) {
     return true;  // unknown message: ignore
 }
 
-// --- client loop --------------------------------------------------------
-
-static void handleClient(SOCKET sock) {
-    DWORD tv = 500;  // ms recv timeout so we can observe g_running
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
-
-    std::string buf;
-    buf.reserve(64 * 1024);
-    char tmp[16 * 1024];
-
-    while (g_running.load()) {
-        int n = recv(sock, tmp, sizeof(tmp), 0);
-        if (n == 0) break;  // peer closed
-        if (n == SOCKET_ERROR) {
-            int e = WSAGetLastError();
-            if (e == WSAETIMEDOUT || e == WSAEWOULDBLOCK) continue;
-            break;
-        }
-        buf.append(tmp, (size_t)n);
-
-        size_t nl;
-        while ((nl = buf.find('\n')) != std::string::npos) {
-            std::string line = buf.substr(0, nl);
-            buf.erase(0, nl + 1);
-            if (line.empty()) continue;
-            json j;
-            try {
-                j = json::parse(line);
-            } catch (...) {
-                continue;  // skip malformed line
-            }
-            if (!dispatch(sock, j)) {
-                return;  // denied
-            }
-        }
-        if (buf.size() > 16 * 1024 * 1024) buf.clear();  // guard runaway
+// Reset all per-connection state when a client goes away. Returning mode to
+// Whiteboard (idle) also makes the mirror video thread drop its client and stop
+// capturing. The whiteboard board content is kept; only transient per-session
+// state is cleared.
+static void resetConnectionState() {
+    AppState& st = AppState::get();
+    {
+        std::lock_guard<std::mutex> lk(st.mutex());
+        st.connected = false;
+        st.deviceName.clear();
+        st.clientVer.clear();
+        st.latencyMs = -1;
+        st.laserOn = false;
+        st.eraserActive = false;     // drop any in-progress eraser stroke
+        st.mode = Mode::Whiteboard;  // idle; stops mirror capture/video push
     }
+    peninject::destroyDevice();
+    postStatus();
+    postWbDirty();
 }
 
-// --- accept loop --------------------------------------------------------
-
+// --- accept + serve loop (one client at a time; keeps listening forever) ----
+//
+// A single select() watches BOTH the listen socket and the current client so
+// that: (a) the server never stops serving when a client drops, (b) a new
+// (reconnecting) client is accepted immediately and the previous — possibly
+// half-open — connection is dropped, and (c) the handshake re-runs for the new
+// client. This is what makes the Android app's auto-reconnect work cleanly.
 static void run(int port) {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
@@ -444,39 +431,74 @@ static void run(int port) {
     if (listen(ls, 1) == SOCKET_ERROR) {
         closesocket(ls); g_listen = INVALID_SOCKET; WSACleanup(); return;
     }
+    logp::line(L"control server listening on 7788");
+
+    SOCKET client = INVALID_SOCKET;
+    std::string buf;
+    buf.reserve(64 * 1024);
+    char tmp[16 * 1024];
+
+    auto dropClient = [&](const wchar_t* why) {
+        if (client != INVALID_SOCKET) {
+            logp::line(why);
+            closesocket(client);
+            client = INVALID_SOCKET;
+            g_client = INVALID_SOCKET;
+            buf.clear();
+            resetConnectionState();
+        }
+    };
 
     while (g_running.load()) {
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(ls, &rfds);
+        if (client != INVALID_SOCKET) FD_SET(client, &rfds);
         timeval to{0, 500 * 1000};
         int sel = select(0, &rfds, nullptr, nullptr, &to);
-        if (sel <= 0) continue;
-        if (!FD_ISSET(ls, &rfds)) continue;
+        if (sel < 0) { dropClient(L"control: select error, dropping client"); continue; }
+        if (sel == 0) continue;
 
-        SOCKET cs = accept(ls, nullptr, nullptr);
-        if (cs == INVALID_SOCKET) continue;
-        g_client = cs;
-
-        handleClient(cs);
-
-        // Client gone: reset live status.
-        {
-            AppState& st = AppState::get();
-            std::lock_guard<std::mutex> lk(st.mutex());
-            st.connected = false;
-            st.deviceName.clear();
-            st.latencyMs = -1;
-            st.laserOn = false;
+        // New (possibly reconnecting) client: take it, drop any previous one.
+        if (FD_ISSET(ls, &rfds)) {
+            SOCKET cs = accept(ls, nullptr, nullptr);
+            if (cs != INVALID_SOCKET) {
+                if (client != INVALID_SOCKET)
+                    dropClient(L"control: new client connecting, dropping previous");
+                BOOL nodelay = TRUE;
+                setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
+                client = cs;
+                g_client = cs;
+                buf.clear();
+                logp::line(L"control: client connected (awaiting hello)");
+            }
         }
-        peninject::destroyDevice();
-        postStatus();
-        postWbDirty();
 
-        closesocket(cs);
-        g_client = INVALID_SOCKET;
+        // Data from the current client.
+        if (client != INVALID_SOCKET && FD_ISSET(client, &rfds)) {
+            int n = recv(client, tmp, sizeof(tmp), 0);
+            if (n == 0) { dropClient(L"control: client disconnected"); continue; }
+            if (n == SOCKET_ERROR) { dropClient(L"control: recv error, dropping client"); continue; }
+
+            buf.append(tmp, (size_t)n);
+            bool deny = false;
+            size_t nl;
+            while ((nl = buf.find('\n')) != std::string::npos) {
+                std::string line = buf.substr(0, nl);
+                buf.erase(0, nl + 1);
+                if (line.empty()) continue;
+                json j;
+                try { j = json::parse(line); }
+                catch (...) { continue; }  // skip malformed line
+                if (!dispatch(client, j)) { deny = true; break; }
+            }
+            if (buf.size() > 16 * 1024 * 1024) buf.clear();  // guard runaway
+            if (deny) dropClient(L"control: pairing denied, dropping client");
+        }
     }
 
+    if (client != INVALID_SOCKET) closesocket(client);
+    g_client = INVALID_SOCKET;
     closesocket(ls);
     g_listen = INVALID_SOCKET;
     WSACleanup();
